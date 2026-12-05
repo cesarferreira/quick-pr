@@ -238,12 +238,8 @@ impl QuickPr {
                 self.activity.tooltip()
             )
         };
-        if let Err(error) = self
-            .shell
-            .activity(count, self.activity.indicator(), tooltip)
-        {
-            self.error = Some(format!("Could not update menu bar activity: {error}"));
-        }
+        self.shell
+            .activity(count, self.activity.indicator(), tooltip);
     }
     fn mark_seen(&mut self) {
         self.highlights.extend(self.activity.pending.clone());
@@ -290,11 +286,11 @@ impl QuickPr {
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for event in self.shell.poll() {
             match event {
-                Event::Toggle => {
+                Event::Toggle { from_tray } => {
                     if native::panel_visible(window) {
                         native::hide_panel(window);
                     } else {
-                        self.shell.show_at_menu(window, cx);
+                        self.shell.show_at_menu(window, cx, from_tray);
                         window.focus(&self.focus);
                         self.show(window, cx);
                     }

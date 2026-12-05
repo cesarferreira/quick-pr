@@ -5,21 +5,26 @@ use global_hotkey::{
 };
 use gpui::{App, Window};
 use objc2::runtime::AnyClass;
-use objc2::{MainThreadMarker, extern_class, extern_methods, rc::Retained};
-use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSColor, NSEvent,
-    NSGlassEffectView, NSGlassEffectViewStyle, NSScreen, NSView, NSWindow, NSWindowStyleMask,
+use objc2::{
+    AllocAnyThread, DeclaredClass, MainThreadMarker, define_class, extern_class, extern_methods,
+    msg_send, rc::Retained, sel,
 };
-use objc2_foundation::{NSAppleEventManager, NSBundle, NSError, NSObject, NSPoint, NSRect, NSSize};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBitmapImageRep,
+    NSCellImagePosition, NSColor, NSDeviceRGBColorSpace, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSMenu,
+    NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSView,
+    NSWindow, NSWindowStyleMask,
+};
+use objc2_foundation::{
+    NSAppleEventManager, NSBundle, NSError, NSObject, NSPoint, NSRect, NSSize, NSString,
+};
 use objc2_quartz_core::{CALayer, kCACornerCurveContinuous};
 use quick_pr::activity::Indicator;
 use quick_pr::login_item::{self, LoginItemAction};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::Cell;
-use tray_icon::{
-    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuId, MenuItem},
-};
+use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem};
 const CORNER_RADIUS: f64 = 22.;
 thread_local! { static HAS_SHOWN: Cell<bool> = const { Cell::new(false) }; }
 fn should_recenter(first: bool, center: (f64, f64), display: (f64, f64, f64, f64)) -> bool {
@@ -237,13 +242,62 @@ fn position_on_cursor_display(window: &NSWindow) {
 }
 
 pub enum Event {
-    Toggle,
+    Toggle { from_tray: bool },
     Refresh,
     Quit,
 }
+
+fn is_secondary_click(event_type: NSEventType, modifiers: NSEventModifierFlags) -> bool {
+    event_type == NSEventType::RightMouseUp
+        || (event_type == NSEventType::LeftMouseUp
+            && modifiers.contains(NSEventModifierFlags::Control))
+}
+
+struct StatusButtonState {
+    menu: Menu,
+    presses: Cell<usize>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "QuickPRStatusButtonTarget"]
+    #[ivars = StatusButtonState]
+    struct StatusButtonTarget;
+
+    impl StatusButtonTarget {
+        #[unsafe(method(quickPRStatusButtonPressed:))]
+        fn pressed(&self, button: &NSStatusBarButton) {
+            let app = NSApplication::sharedApplication(MainThreadMarker::from(self));
+            if let Some(event) = app.currentEvent()
+                && is_secondary_click(event.r#type(), event.modifierFlags())
+            {
+                // Keep the menu off NSStatusItem so AppKit delivers primary clicks to this action.
+                // The Menu owns this NSMenu for the duration of the call.
+                let menu = unsafe { &*self.ivars().menu.ns_menu().cast::<NSMenu>() };
+                let bounds = button.bounds();
+                let bottom = if button.isFlipped() {
+                    bounds.origin.y + bounds.size.height
+                } else {
+                    bounds.origin.y
+                };
+                menu.popUpMenuPositioningItem_atLocation_inView(
+                    None,
+                    NSPoint::new(bounds.origin.x, bottom),
+                    Some(button),
+                );
+            } else {
+                let presses = &self.ivars().presses;
+                presses.set(presses.get() + 1);
+            }
+        }
+    }
+);
+
 pub struct Shell {
-    tray: TrayIcon,
-    _menu: Menu,
+    status_item: Retained<NSStatusItem>,
+    button: Retained<NSStatusBarButton>,
+    button_target: Retained<StatusButtonTarget>,
     keys: GlobalHotKeyManager,
     hotkey: Option<HotKey>,
     refresh: MenuId,
@@ -253,6 +307,45 @@ pub struct Shell {
     dot: Retained<CALayer>,
     activity_signature: Option<(usize, Indicator, String)>,
 }
+
+fn status_icon() -> Result<Retained<NSImage>> {
+    const SIDE: i32 = 36;
+    // A null plane pointer asks AppKit to allocate packed RGBA storage.
+    let bitmap = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), std::ptr::null_mut(), SIDE as isize, SIDE as isize, 8, 4,
+            true, false, NSDeviceRGBColorSpace, (SIDE * 4) as isize, 32,
+        )
+    }
+    .context("Could not allocate the menu bar icon")?;
+    let data = std::ptr::NonNull::new(bitmap.bitmapData())
+        .context("Could not access the menu bar icon pixels")?;
+    // The allocated bitmap contains SIDE rows of SIDE packed RGBA pixels.
+    let rgba = unsafe { std::slice::from_raw_parts_mut(data.as_ptr(), (SIDE * SIDE * 4) as usize) };
+    rgba.fill(0);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let circle = [(10, 8), (10, 28), (27, 28)].iter().any(|(cx, cy)| {
+                let r = (x - cx).pow(2) + (y - cy).pow(2);
+                (6..=20).contains(&r)
+            });
+            let stem = (9..=11).contains(&x) && (12..=24).contains(&y);
+            let branch = ((25..=27).contains(&x) && (13..=24).contains(&y))
+                || ((16..=25).contains(&x) && (10..=12).contains(&y));
+            let arrow = (14..=19).contains(&x) && (y - 11).abs() == x - 14;
+            if circle || stem || branch || arrow {
+                rgba[((y * SIDE + x) * 4 + 3) as usize] = 255;
+            }
+        }
+    }
+    let size = NSSize::new(18., 18.);
+    bitmap.setSize(size);
+    let image = NSImage::initWithSize(NSImage::alloc(), size);
+    image.addRepresentation(&bitmap);
+    image.setTemplate(true);
+    Ok(image)
+}
+
 impl Shell {
     pub fn new() -> Result<Self> {
         let keys = GlobalHotKeyManager::new()?;
@@ -268,39 +361,32 @@ impl Shell {
         let refresh = MenuItem::new("Refresh", true, None);
         let quit = MenuItem::new("Quit Quick PR", true, None);
         let menu = Menu::with_items(&[&show, &refresh, &quit])?;
-        let mut rgba = vec![0u8; 36 * 36 * 4];
-        for y in 0i32..36 {
-            for x in 0i32..36 {
-                let circle = [(10, 8), (10, 28), (27, 28)].iter().any(|(cx, cy)| {
-                    let r = (x - cx).pow(2) + (y - cy).pow(2);
-                    (6..=20).contains(&r)
-                });
-                let stem = (9..=11).contains(&x) && (12..=24).contains(&y);
-                let branch = ((25..=27).contains(&x) && (13..=24).contains(&y))
-                    || ((16..=25).contains(&x) && (10..=12).contains(&y));
-                let arrow = (14..=19).contains(&x) && (y - 11).abs() == x - 14;
-                if circle || stem || branch || arrow {
-                    rgba[((y * 36 + x) * 4 + 3) as usize] = 255;
-                }
-            }
-        }
-        let tray = TrayIconBuilder::new()
-            .with_id("quick-pr")
-            .with_icon(Icon::from_rgba(rgba, 36, 36)?)
-            .with_icon_as_template(true)
-            .with_tooltip("Quick PR · ⌃⌥P")
-            .with_menu(Box::new(menu.clone()))
-            .with_menu_on_left_click(false)
-            .build()
-            .context("Could not create menu bar icon")?;
         // Keep the PR symbol as an adaptive template image. A separate color layer
         // preserves the activity dot's color without disabling macOS icon tinting.
         let mtm =
             MainThreadMarker::new().context("Menu bar indicator must run on the main thread")?;
-        let button = tray
-            .ns_status_item()
-            .and_then(|item| item.button(mtm))
+        let icon = status_icon()?;
+        let status_item =
+            NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        let button = status_item
+            .button(mtm)
             .context("Could not find the menu bar button")?;
+        let target = mtm
+            .alloc::<StatusButtonTarget>()
+            .set_ivars(StatusButtonState {
+                menu,
+                presses: Cell::new(0),
+            });
+        // Retain the target in Shell because the AppKit button's target property is weak.
+        let button_target: Retained<StatusButtonTarget> = unsafe { msg_send![super(target), init] };
+        unsafe {
+            button.setTarget(Some(&button_target));
+            button.setAction(Some(sel!(quickPRStatusButtonPressed:)));
+        }
+        button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+        button.setImage(Some(&icon));
+        button.setImagePosition(NSCellImagePosition::ImageLeft);
+        button.setToolTip(Some(&NSString::from_str("Quick PR · ⌃⌥P")));
         button.setWantsLayer(true);
         let layer = button
             .layer()
@@ -316,8 +402,9 @@ impl Shell {
         dot.setHidden(true);
         layer.addSublayer(&dot);
         Ok(Self {
-            tray,
-            _menu: menu,
+            status_item,
+            button,
+            button_target,
             keys,
             hotkey,
             show: show.id().clone(),
@@ -328,17 +415,18 @@ impl Shell {
             activity_signature: None,
         })
     }
-    pub fn activity(&mut self, count: usize, indicator: Indicator, tooltip: String) -> Result<()> {
+    pub fn activity(&mut self, count: usize, indicator: Indicator, tooltip: String) {
         let signature = (count, indicator, tooltip);
         if self.activity_signature.as_ref() == Some(&signature) {
-            return Ok(());
+            return;
         }
         // The title extends to the right; keep the dot anchored to the PR symbol.
-        self.tray.set_title(Some(if count > 0 {
+        let title = if count > 0 {
             format!(" {count}")
         } else {
             String::new()
-        }));
+        };
+        self.button.setTitle(&NSString::from_str(&title));
         let color = match indicator {
             Indicator::Quiet => None,
             Indicator::New => Some((0.18, 0.58, 1.)),
@@ -350,34 +438,24 @@ impl Shell {
             self.dot.setBackgroundColor(Some(&color.CGColor()));
         }
         self.dot.setHidden(color.is_none());
-        self.tray.set_tooltip(Some(&signature.2))?;
+        self.button
+            .setToolTip(Some(&NSString::from_str(&signature.2)));
         self.activity_signature = Some(signature);
-        Ok(())
     }
     pub fn poll(&self) -> Vec<Event> {
-        let mut events = vec![];
-        for event in TrayIconEvent::receiver().try_iter() {
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-            ) {
-                events.push(Event::Toggle);
-            }
-        }
+        let mut events: Vec<_> = (0..self.button_target.ivars().presses.replace(0))
+            .map(|_| Event::Toggle { from_tray: true })
+            .collect();
         for event in GlobalHotKeyEvent::receiver().try_iter() {
             if self.hotkey.is_some_and(|k| k.id() == event.id)
                 && event.state == HotKeyState::Pressed
             {
-                events.push(Event::Toggle);
+                events.push(Event::Toggle { from_tray: false });
             }
         }
         for event in MenuEvent::receiver().try_iter() {
             if event.id == self.show {
-                events.push(Event::Toggle);
+                events.push(Event::Toggle { from_tray: true });
             } else if event.id == self.refresh {
                 events.push(Event::Refresh);
             } else if event.id == self.quit {
@@ -386,27 +464,49 @@ impl Shell {
         }
         events
     }
-    pub fn show_at_menu(&self, window: &mut Window, cx: &mut App) {
+    fn tray_anchor(&self) -> Option<(NSRect, Retained<NSScreen>)> {
+        let button = &self.button;
+        let window = button.window()?;
+        let rect = button.convertRect_toView(button.bounds(), None);
+        Some((window.convertRectToScreen(rect), window.screen()?))
+    }
+
+    pub fn show_at_menu(&self, window: &mut Window, cx: &mut App, from_tray: bool) {
         show_panel(window, cx);
-        // AppKit mouse coordinates and window frames share logical points.
-        if let Some(native) = native_window(window) {
-            let cursor = NSEvent::mouseLocation();
-            if let Some(screen) = native.screen() {
-                let visible = screen.visibleFrame();
-                let frame = native.frame();
-                let x = (cursor.x - frame.size.width / 2.).clamp(
-                    visible.origin.x,
-                    (visible.origin.x + visible.size.width - frame.size.width)
-                        .max(visible.origin.x),
-                );
-                let y = visible.origin.y + visible.size.height - frame.size.height - 8.;
-                native.setFrameOrigin(NSPoint::new(x, y.max(visible.origin.y)));
-            }
-        }
+        let Some(native) = native_window(window) else {
+            return;
+        };
+        let anchor = if from_tray { self.tray_anchor() } else { None };
+        // Status button and panel frames are both in AppKit screen points.
+        let (center_x, top, visible) = if let Some((button, screen)) = anchor {
+            let visible = screen.visibleFrame();
+            (
+                button.origin.x + button.size.width / 2.,
+                button.origin.y.min(visible.origin.y + visible.size.height),
+                visible,
+            )
+        } else if let Some(screen) = native.screen() {
+            let visible = screen.visibleFrame();
+            (
+                NSEvent::mouseLocation().x,
+                visible.origin.y + visible.size.height,
+                visible,
+            )
+        } else {
+            return;
+        };
+        let frame = native.frame();
+        let x = (center_x - frame.size.width / 2.).clamp(
+            visible.origin.x,
+            (visible.origin.x + visible.size.width - frame.size.width).max(visible.origin.x),
+        );
+        let y = (top - frame.size.height - 8.).max(visible.origin.y);
+        native.setFrameOrigin(NSPoint::new(x, y));
     }
 }
 impl Drop for Shell {
     fn drop(&mut self) {
+        NSStatusBar::systemStatusBar().removeStatusItem(&self.status_item);
         if let Some(key) = self.hotkey {
             let _ = self.keys.unregister(key);
         }
@@ -528,6 +628,29 @@ pub fn notify(message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_secondary_clicks_open_the_status_menu() {
+        assert!(!is_secondary_click(
+            NSEventType::LeftMouseUp,
+            NSEventModifierFlags::empty()
+        ));
+        assert!(is_secondary_click(
+            NSEventType::RightMouseUp,
+            NSEventModifierFlags::empty()
+        ));
+        assert!(is_secondary_click(
+            NSEventType::LeftMouseUp,
+            NSEventModifierFlags::Control
+        ));
+    }
+
+    #[test]
+    fn status_icon_is_an_eighteen_point_template() {
+        let image = status_icon().unwrap();
+        assert!(image.isTemplate());
+        assert_eq!(image.size(), NSSize::new(18., 18.));
+    }
 
     #[test]
     fn login_service_reports_a_known_status_without_registering() {

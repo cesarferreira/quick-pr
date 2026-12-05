@@ -2,6 +2,11 @@
 
 All notable changes to Quick PR.
 
+## [Unreleased]
+
+### Fixes
+- Open the panel beneath the menu bar icon on a single press.
+
 ## [0.1.0] - 2026-11-17
 
 

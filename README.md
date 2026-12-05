@@ -66,7 +66,7 @@ cd quick-pr
 make install
 ```
 
-The app opens from `~/Applications/Quick PR.app`. Click its menu bar icon or press **Control–Option–P**. Open at login is enabled by default; toggle **Login on/off** in the panel.
+The app opens from `~/Applications/Quick PR.app`. Click its menu bar icon or press **Control–Option–P** to open the panel. Right-click the icon for the Quick PR menu. Open at login is enabled by default; toggle **Login on/off** in the panel.
 
 ## How it works
 
