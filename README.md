@@ -63,8 +63,10 @@ Open at login requires the app bundle. To build and install it from source, inst
 ```sh
 git clone https://github.com/cesarferreira/quick-pr.git
 cd quick-pr
-make install
+make install-release
 ```
+
+`make install` runs the same release build and installation.
 
 The app opens from `~/Applications/Quick PR.app`. Click its menu bar icon or press **Control–Option–P** to open the panel. Right-click the icon for the Quick PR menu. Open at login is enabled by default; toggle **Login on/off** in the panel.
 

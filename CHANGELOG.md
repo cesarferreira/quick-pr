@@ -4,6 +4,9 @@ All notable changes to Quick PR.
 
 ## [Unreleased]
 
+### Changes
+- Add `make install-release` to build and install the app from source.
+
 ### Fixes
 - Open the panel beneath the menu bar icon on a single press.
 
