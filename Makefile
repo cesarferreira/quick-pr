@@ -2,7 +2,7 @@ LEVEL ?= minor
 GIT_CLIFF_VERSION ?= 2.14.2
 CARGO_RELEASE_VERSION ?= 1.1.2
 
-.PHONY: build run test check package install install-release clean
+.PHONY: build run test check package install clean
 build:
 	cargo build
 run:
@@ -20,7 +20,6 @@ install: package
 	@mkdir -p "$(HOME)/Applications"
 	ditto "dist/Quick PR.app" "$(HOME)/Applications/Quick PR.app"
 	open "$(HOME)/Applications/Quick PR.app"
-install-release: install
 clean:
 	cargo clean -p quick-pr
 	rm -rf dist
